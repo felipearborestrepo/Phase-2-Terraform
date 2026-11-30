@@ -146,7 +146,141 @@ PKCE means a stolen authorization code is useless without the verifier, which ne
    python3 signin.py
    ```
 
-7. Translate a group ID from the token into its name.
+### Step 17a: Register the NovaLab HR API (OAuth 2.0)
+
+**Goal:** Register an API in Entra ID that accepts OAuth 2.0 access tokens, and let the Employee Portal request permission to call it on behalf of a signed-in user.
+
+**What I did:**
+1. Added the **NovaLab HR API** app registration to `entra/apps.tf`, exposing one delegated scope: `Employees.Read`.
+2. Gave the API its identifier URI, `api://<client ID>`, and a service principal.
+3. Updated the **Employee Portal** to request the `Employees.Read` scope.
+4. Applied it through a pull request, an HCP Terraform plan and an approved apply.
+5. Granted admin consent for the new scope.
+
+<img width="1592" height="757" alt="Screenshot 2026-11-29 at 20 44 02" src="https://github.com/user-attachments/assets/23976cfb-ce8b-43da-82c2-152e02dfea0e" />
+
+<img width="1366" height="755" alt="Screenshot 2026-11-29 at 20 43 15" src="https://github.com/user-attachments/assets/c24c414d-efbf-479b-bbc8-9e9bcdc9f896" />
+
+<img width="1343" height="743" alt="Screenshot 2026-11-29 at 20 44 58" src="https://github.com/user-attachments/assets/70408bc7-9ebb-4a43-8be6-5674551795d1" />
+
+**Why it matters:**
+Step 16 used OIDC to answer **"who is this user?"** with an ID token. This step prepares OAuth 2.0, which answers **"what may this app do?"** with an access token. An API should never trust a caller just because it signed in; it should check that the token was issued **for this API**, with the **right permission**.
+
+**The three roles in OAuth 2.0:**
+
+| Role | In this project | Job |
+|---|---|---|
+| **Client** | NovaLab Employee Portal | Requests an access token and calls the API |
+| **Authorization server** | Microsoft Entra ID | Signs the user in, checks consent, issues the token |
+| **Resource server** | NovaLab HR API | Accepts the token and decides what to return |
+
+**Where a scope lives:**
+
+| Step | Where | What |
+|---|---|---|
+| The API **defines** the scope | HR API > Expose an API | `api://<client ID>/Employees.Read` |
+| The client **requests** it | Employee Portal > API permissions | `required_resource_access` |
+| An admin **approves** it | Admin consent | Users in this tenant can't consent themselves |
+
+**The code:**
+
+| Piece | Meaning |
+|---|---|
+| `random_uuid` | Every scope needs a permanent unique ID; Terraform generates it once and keeps it in state |
+| `oauth2_permission_scope` | A **delegated permission** the API offers: the app acts on behalf of a signed-in user |
+| `type = "User"` | The scope could be consented to by users (this tenant still requires an admin) |
+| `requested_access_token_version = 2` | Entra issues v2 access tokens for this API, so the token's `aud` is the API's client ID |
+| `group_membership_claims` on the API | Puts the user's group IDs in access tokens for this API, so the API can authorize by group |
+| `azuread_application_identifier_uri` | Sets the API's name, `api://<client ID>`, after the app exists (an app can't reference its own client ID while being created) |
+| `lifecycle { ignore_changes = [identifier_uris] }` | Stops the application resource from fighting the identifier URI resource over the same setting |
+| Second `required_resource_access` on the portal | The portal now requests two permissions: Graph `User.Read` and HR API `Employees.Read` |
+
+<img width="876" height="764" alt="Screenshot 2026-11-29 at 21 29 41" src="https://github.com/user-attachments/assets/a31cf5f5-8d4f-4a78-b4b4-9a54fd7a6e49" />
+
+**Delegated vs application permissions:**
+
+| | Delegated (scope) | Application (app role) |
+|---|---|---|
+| Who it acts for | A signed-in user | The app itself, no user |
+| Limited by | The user's own access **and** the scope | Only the permission granted |
+| OAuth flow | Authorization Code + PKCE | Client Credentials |
+| In this project | Employee Portal → HR API | The Terraform service principal → Microsoft Graph (Step 7) |
+
+The Client Credentials flow normally needs a client secret or certificate. This project already runs it **without** one: the Terraform service principal signs in with workload identity federation, so I didn't create a secret just for a demo.
+
+**Troubleshooting:**
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `check (entra)` failed: `Unsupported block type` | The second `required_resource_access` block was pasted inside the first block's `resource_access` | Made the two blocks siblings at the same level |
+| Block not recognized | Typo: `required_resources_access` | `required_resource_access`; the two blocks must have the same shape |
+| Red `{` on the resource in VS Code | `resource_access` was never closed, so the resource was one `}` short | Added the missing `}`; clicking after a `{` highlights its matching `}` |
+| `terraform output`: `Failed to read organization ... unauthorized` | The HCP Terraform token from `terraform login` had expired | Ran `terraform login` again; alternatively read the client ID from Entra with `az ad app list` |
+
+**Lesson:** running `terraform validate` locally catches structural mistakes in seconds, before the pipeline does.
+
+**Key terms:**
+- **Access token:** a token an app sends to an API to prove what it's allowed to do.
+- **Resource server:** an API that accepts access tokens.
+- **Scope:** a delegated permission an API offers, like `Employees.Read`.
+- **Identifier URI:** the API's name in scopes (`api://...`).
+- **`aud` (audience):** the API a token was issued for; an API must reject tokens meant for anyone else.
+
+**Commands used (in order):**
+
+1. Start from the latest `main` and create a branch.
+   ```bash
+   git checkout main
+   git pull
+   git checkout -b hr-api-app
+   ```
+
+2. *(VS Code: added the HR API to `entra/apps.tf`, the HR API permission to the Employee Portal, and the `hr_api_client_id` output.)* Format and validate locally.
+   ```bash
+   cd entra
+   terraform fmt
+   terraform validate
+   cd ..
+   ```
+
+3. Commit, push, open a pull request and wait for the checks and the HCP Terraform plan.
+   ```bash
+   git add .
+   git commit -m "Step 17: Register the NovaLab HR API (OAuth 2.0)"
+   git push -u origin hr-api-app
+   gh pr create --fill
+   gh pr checks --watch
+   ```
+
+4. Merge and update my local `main`; then *(HCP Terraform: confirmed and applied the run)*.
+   ```bash
+   gh pr merge --merge --delete-branch
+   git pull
+   ```
+   <img width="882" height="530" alt="Screenshot 2026-11-29 at 21 37 27" src="https://github.com/user-attachments/assets/b47ab634-5251-4208-8f9c-76bd451ed627" />
+
+5. Read the HR API's client ID, from Terraform's outputs or directly from Entra.
+   ```bash
+   cd entra
+   terraform output -raw hr_api_client_id; echo
+   ```
+<img width="702" height="42" alt="Screenshot 2026-11-29 at 21 32 57" src="https://github.com/user-attachments/assets/7f729486-9431-4a18-9129-a9bf40afdf59" />
+
+6. Grant admin consent for the Employee Portal's permissions, then confirm both grants.
+   ```bash
+   export NOVALAB_CLIENT_ID="<Employee Portal client ID>"
+   az ad app permission admin-consent --id $NOVALAB_CLIENT_ID
+   az ad app permission list-grants --id $NOVALAB_CLIENT_ID -o table
+   ```
+<img width="818" height="100" alt="Screenshot 2026-11-29 at 21 31 44" src="https://github.com/user-attachments/assets/96924206-a956-4328-a4ed-23eac1c1af75" />
+
+7. Get the object IDs of the groups allowed to read HR data.
+   ```bash
+   az ad group show --group SG-IT --query id -o tsv
+   az ad group show --group SG-HR --query id -o tsv
+   ```
+8. Translate a group ID from the token into its name.
    ```bash
    az ad group show --group <group ID> --query displayName -o tsv
    ```
+<img width="777" height="108" alt="Screenshot 2026-11-29 at 21 33 29" src="https://github.com/user-attachments/assets/16c0dad8-83be-4f9c-a9c1-4ea9010835dd" />
