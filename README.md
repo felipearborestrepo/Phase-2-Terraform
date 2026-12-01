@@ -284,3 +284,160 @@ The Client Credentials flow normally needs a client secret or certificate. This 
    az ad group show --group <group ID> --query displayName -o tsv
    ```
 <img width="777" height="108" alt="Screenshot 2026-11-29 at 21 33 29" src="https://github.com/user-attachments/assets/16c0dad8-83be-4f9c-a9c1-4ea9010835dd" />
+
+
+### Step 17b: Protect the HR API with OAuth 2.0 access tokens
+
+**Goal:** Build an API that only accepts valid access tokens issued for it, with the right scope, for users in allowed groups, and prove each check by breaking it on purpose.
+
+**What I did:**
+1. Wrote the **NovaLab HR API** (`apps/hr-api/api.py`), which returns the employee list from `users.yaml`.
+2. Wrote a **client** (`apps/hr-api/call_api.py`) that signs a user in through the Employee Portal, gets an access token for the API, and calls it.
+3. Ran five tests: no token, a fake token, an ID token, an allowed user, and a user outside the allowed groups.
+
+<img width="1040" height="737" alt="Screenshot 2026-12-01 at 17 06 40" src="https://github.com/user-attachments/assets/f62c88e0-3128-4343-bde9-203a41f7d79f" />
+
+<img width="845" height="344" alt="Screenshot 2026-12-01 at 17 03 16" src="https://github.com/user-attachments/assets/48712750-b8f3-4dea-ad6e-11dff6b53322" />
+
+**The flow:**
+
+```
+1. The client asks Entra for scope api://<HR API>/Employees.Read (Authorization Code + PKCE)
+2. Entra signs the user in, checks admin consent, issues an ACCESS TOKEN for the HR API
+3. The client calls GET /employees with "Authorization: Bearer <token>"
+4. The API validates the token, then authorizes the user
+5. 200 with data, or 401 / 403 with the reason
+```
+
+**What the API checks, in order:**
+
+| # | Check | How | Fails with |
+|---|---|---|---|
+| 1 | A bearer token is present | `Authorization: Bearer ...` header | 401 |
+| 2 | **Signature** is Entra's | Public keys from the tenant's JWKS endpoint (`/discovery/v2.0/keys`), matched by `kid` | 401 |
+| 3 | **Issuer** (`iss`) is my tenant | `https://login.microsoftonline.com/<tenant>/v2.0` | 401 |
+| 4 | **Audience** (`aud`) is this API | Must equal the HR API's client ID | 401 |
+| 5 | **Not expired** (`exp`) | Token lifetime | 401 |
+| 6 | **Scope** (`scp`) includes `Employees.Read` | The app was granted permission to call the API | 403 |
+| 7 | **Group** (`groups`) is SG-HR or SG-IT | The user is allowed to see HR data | 403 |
+
+Checks 1–5 answer **"is this a genuine token meant for me?"** (authentication of the token → 401). Checks 6–7 answer **"is this caller allowed?"** (authorization → 403).
+
+**Two layers of authorization:**
+- **Scope** limits the **app**: the Employee Portal may call the HR API only for `Employees.Read`.
+- **Groups** limit the **user**: only HR and IT may see employee data.
+A delegated token can never do more than both allow.
+
+**Test results:**
+
+| # | Request | Result | Why |
+|---|---|---|---|
+| 1 | No token | **401** | Missing bearer token |
+| 2 | `Bearer not-a-real-token` | **401** | Not a valid JWT |
+| 3 | Sam's **ID token** | **401** | `aud` is the Employee Portal, not the HR API |
+| 4 | Sam's access token (IT) | **200** | Valid token, scope present, user in SG-IT |
+| 5 | Alex's access token (Finance) | **403** | Valid token and scope, but user not in an allowed group |
+
+**ID token vs access token:**
+
+| | ID token | Access token |
+|---|---|---|
+| Answers | Who is the user? | What may this app do at this API? |
+| Audience (`aud`) | The client app | The API |
+| Read by | The client app | The API |
+| Protocol | OIDC | OAuth 2.0 |
+
+Test 3 shows why an API must check `aud`: the ID token had a genuine Entra signature, but it was never meant for this API.
+
+**Why not trust the token without checking?** Anyone can create a JWT-shaped string (Test 2). Only the signature check proves Entra issued it, and only `iss` and `aud` prove it came from my tenant **for this API**.
+
+**Key terms:**
+- **Bearer token:** whoever holds the token can use it, so it must be short-lived and sent only over HTTPS in production.
+- **JWKS:** the public keys Entra publishes so APIs can verify token signatures.
+- **`scp`:** the delegated scopes in an access token.
+- **401 Unauthorized:** the token is missing or invalid for this API.
+- **403 Forbidden:** the token is valid, but the caller isn't allowed.
+
+**Commands used (in order):**
+
+1. Create a branch, a folder, and a Python environment with the packages.
+   ```bash
+   git checkout main
+   git pull
+   git checkout -b hr-api-code
+   mkdir -p apps/hr-api
+   cd apps/hr-api
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install flask "pyjwt[crypto]" pyyaml requests msal
+   ```
+<img width="785" height="407" alt="Screenshot 2026-12-01 at 17 01 44" src="https://github.com/user-attachments/assets/14cab79f-dfcf-4512-9532-03933afbc75a" />
+
+2. *(VS Code: wrote `api.py`, `call_api.py` and `requirements.txt`.)* Terminal 1: set the API's settings and start it on port 5001.
+   ```bash
+   export NOVALAB_TENANT_ID="<tenant ID>"
+   export HR_API_CLIENT_ID="<HR API client ID>"
+   export HR_ALLOWED_GROUP_IDS="<SG-IT ID>,<SG-HR ID>"
+   python3 api.py
+   ```
+<img width="847" height="147" alt="Screenshot 2026-12-01 at 17 02 17" src="https://github.com/user-attachments/assets/97e41dac-dc9c-4bfe-8b0c-6eaa2db24032" />
+
+3. Terminal 2: activate the environment and set the client's settings.
+   ```bash
+   cd ~/Desktop/identity-platform-iac/apps/hr-api
+   source .venv/bin/activate
+   export NOVALAB_CLIENT_ID="<Employee Portal client ID>"
+   export NOVALAB_TENANT_ID="<tenant ID>"
+   export HR_API_CLIENT_ID="<HR API client ID>"
+   ```
+<img width="820" height="50" alt="Screenshot 2026-12-01 at 17 05 20" src="https://github.com/user-attachments/assets/e0b5ac27-640f-4fb9-b553-f569aa8c0def" />
+
+| `Need admin approval` again, after Step 16's consent | Admin consent covers only the permissions that existed when it was granted; `Employees.Read` was added later | Granted admin consent again; `list-grants` then showed both `User.Read` and `Employees.Read` |
+
+```bash
+az ad app permission admin-consent --id fe127f5b-481b-44c6-a565-b6a037078987
+az ad app permission list-grants --id fe127f5b-481b-44c6-a565-b6a037078987 -o table
+```
+<img width="1168" height="110" alt="Screenshot 2026-12-01 at 16 49 20" src="https://github.com/user-attachments/assets/dfae4fdb-900a-4313-9b35-8d9156538645" />
+
+4. Test 1: call the API without a token.
+   ```bash
+   curl -i http://localhost:5001/employees
+   ```
+<img width="785" height="254" alt="Screenshot 2026-12-01 at 16 51 23" src="https://github.com/user-attachments/assets/dd733604-53f6-4be1-b3f1-33c340437a45" />
+
+5. Test 2: call it with a fake token.
+   ```bash
+   curl -i -H "Authorization: Bearer not-a-real-token" http://localhost:5001/employees
+   ```
+<img width="842" height="141" alt="Screenshot 2026-12-01 at 16 51 59" src="https://github.com/user-attachments/assets/9f799970-1f02-4d06-a61f-9f1b98c0e8a5" />
+
+6. Test 3: send the ID token instead of the access token.
+   ```bash
+   python3 call_api.py idtoken
+   ```
+
+<img width="839" height="374" alt="Screenshot 2026-12-01 at 16 56 35" src="https://github.com/user-attachments/assets/4fec05d0-1e31-4151-b319-7322eb0e1e74" />
+
+7. Tests 4 and 5: send the access token, signed in as Sam Chen (IT), then as Alex Rivera (Finance).
+   ```bash
+   python3 call_api.py
+   ```
+<img width="732" height="528" alt="Screenshot 2026-12-01 at 16 23 35" src="https://github.com/user-attachments/assets/4b6b1643-f7ca-489e-9269-d5b53a67fcc0" />
+
+<img width="853" height="558" alt="Screenshot 2026-12-01 at 16 57 10" src="https://github.com/user-attachments/assets/8615967f-7aa6-4d6b-b547-1a4a62fad319" />
+
+<img width="853" height="157" alt="Screenshot 2026-12-01 at 16 58 36" src="https://github.com/user-attachments/assets/f9cd54ad-1bd6-44ef-a8da-e709c04067cf" />
+
+8. *(Terminal 1: stopped the API with Ctrl+C.)* Leave the environment, then save through a pull request.
+   ```bash
+   deactivate
+   cd ../..
+   git add .
+   git commit -m "Step 17: HR API protected with OAuth 2.0 access tokens"
+   git push -u origin hr-api-code
+   gh pr create --fill
+   gh pr checks --watch
+   gh pr merge --merge --delete-branch
+   git pull
+   ```
